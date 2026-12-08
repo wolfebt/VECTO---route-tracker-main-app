@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
+
 /**
  * Google Places Address Autocomplete adapter supporting:
  * 1. Modern Places API (New): `AutocompleteSuggestion.fetchAutocompleteSuggestions`
@@ -63,7 +66,7 @@ function isPlacesAccessError(err) {
   ]
     .filter(Boolean)
     .join(' ');
-  return /PERMISSION_DENIED|REQUEST_DENIED|ApiTargetBlocked|ApiNotActivated|SERVICE_DISABLED|AccessNotConfigured|FORBIDDEN|\b403\b|not enabled|not authorized|API_KEY|has not been used|disabled|Places API \(New\)/i.test(
+  return /PERMISSION_DENIED|REQUEST_DENIED|ApiTargetBlocked|ApiNotActivated|LegacyApiNotActivated|RefererNotAllowed|BillingNotEnabled|SERVICE_DISABLED|AccessNotConfigured|FORBIDDEN|\b403\b|not enabled|not authorized|API_KEY|has not been used|disabled|Places API \(New\)/i.test(
     combined
   );
 }
@@ -122,8 +125,19 @@ function queryLegacyPlaceDetails(service, request, timeoutMs = 4000) {
   });
 }
 
-function geocodeAddressList(address, maxResults = 5, timeoutMs = 4000) {
-  if (typeof window === 'undefined' || typeof window.google?.maps?.Geocoder !== 'function') {
+function getGeocoderConstructor(geocodingLib = null) {
+  if (typeof geocodingLib?.Geocoder === 'function') {
+    return geocodingLib.Geocoder;
+  }
+  if (typeof window !== 'undefined' && typeof window.google?.maps?.Geocoder === 'function') {
+    return window.google.maps.Geocoder;
+  }
+  return null;
+}
+
+function geocodeAddressList(address, maxResults = 5, timeoutMs = 4000, geocodingLib = null) {
+  const GeocoderCtor = getGeocoderConstructor(geocodingLib);
+  if (!GeocoderCtor) {
     return Promise.resolve([]);
   }
 
@@ -137,8 +151,8 @@ function geocodeAddressList(address, maxResults = 5, timeoutMs = 4000) {
     }, timeoutMs);
 
     try {
-      const geocoder = new window.google.maps.Geocoder();
-      geocoder.geocode({ address }, (results, status) => {
+      const geocoder = new GeocoderCtor();
+      const maybePromise = geocoder.geocode({ address }, (results, status) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -148,6 +162,22 @@ function geocodeAddressList(address, maxResults = 5, timeoutMs = 4000) {
         }
         resolve([]);
       });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise
+          .then((res) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const results = Array.isArray(res?.results) ? res.results : Array.isArray(res) ? res : [];
+            resolve(results.slice(0, maxResults));
+          })
+          .catch(() => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve([]);
+          });
+      }
     } catch {
       if (!settled) {
         settled = true;
@@ -179,8 +209,10 @@ function isStatusRequestDenied(status, placesLib) {
 export async function fetchAddressSuggestions({
   input,
   placesLib,
+  geocodingLib = null,
   sessionToken = null,
   autocompleteServiceRef = null,
+  locationBiasCoords = null,
 }) {
   const text = String(input || '').trim();
   if (text.length < 2) {
@@ -193,9 +225,27 @@ export async function fetchAddressSuggestions({
   const hasModern = typeof placesLib?.AutocompleteSuggestion?.fetchAutocompleteSuggestions === 'function';
   if (!modernPlacesBlocked && hasModern) {
     try {
-      const req = { input: text };
+      const req = {
+        input: text,
+        internalUsageAttributionIds: ['gmp_git_agentskills_v1'],
+      };
       if (sessionToken) {
         req.sessionToken = sessionToken;
+      }
+      if (
+        locationBiasCoords &&
+        typeof locationBiasCoords.lat === 'number' &&
+        Number.isFinite(locationBiasCoords.lat) &&
+        typeof locationBiasCoords.lng === 'number' &&
+        Number.isFinite(locationBiasCoords.lng) &&
+        Math.abs(locationBiasCoords.lng) <= 179
+      ) {
+        req.locationBias = {
+          south: Math.max(-90, locationBiasCoords.lat - 0.5),
+          north: Math.min(90, locationBiasCoords.lat + 0.5),
+          west: Math.max(-180, locationBiasCoords.lng - 0.5),
+          east: Math.min(180, locationBiasCoords.lng + 0.5),
+        };
       }
       const res = await placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions(req);
       const list = Array.isArray(res?.suggestions) ? res.suggestions : [];
@@ -305,10 +355,9 @@ export async function fetchAddressSuggestions({
     legacyServiceUnavailable &&
     legacyWidgetUnavailable &&
     text.length >= 3 &&
-    typeof window !== 'undefined' &&
-    typeof window.google?.maps?.Geocoder === 'function'
+    getGeocoderConstructor(geocodingLib)
   ) {
-    const results = await geocodeAddressList(text, 5);
+    const results = await geocodeAddressList(text, 5, 4000, geocodingLib);
     const suggestions = results
       .map((r, idx) => {
         const formatted = extractText(r?.formatted_address);
@@ -334,6 +383,7 @@ export async function fetchAddressSuggestions({
 export async function resolveAddressSuggestion({
   suggestion,
   placesLib,
+  geocodingLib = null,
   sessionToken = null,
   placesServiceDivRef = null,
 }) {
@@ -390,7 +440,7 @@ export async function resolveAddressSuggestion({
     }
 
     if (fallbackText) {
-      const results = await geocodeAddressList(fallbackText, 1, 3000);
+      const results = await geocodeAddressList(fallbackText, 1, 3000, geocodingLib);
       if (results[0]?.geometry?.location) {
         const { lat, lng } = extractLatLng(results[0].geometry.location);
         return { address: fallbackText, lat, lng, rotateSessionToken: true };
@@ -409,4 +459,187 @@ export async function resolveAddressSuggestion({
   }
 
   return { address: fallbackText, lat: null, lng: null, rotateSessionToken: false };
+}
+
+const PREFERRED_REVERSE_GEOCODE_TYPES = new Set([
+  'street_address',
+  'premise',
+  'subpremise',
+  'route',
+  'establishment',
+]);
+
+function pickBestReverseGeocodeAddress(results) {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const preferred = results.find(
+    (r) =>
+      extractText(r?.formatted_address) &&
+      Array.isArray(r?.types) &&
+      r.types.some((t) => PREFERRED_REVERSE_GEOCODE_TYPES.has(t))
+  );
+  if (preferred) {
+    return extractText(preferred.formatted_address);
+  }
+  const firstWithAddress = results.find((r) => extractText(r?.formatted_address));
+  return firstWithAddress ? extractText(firstWithAddress.formatted_address) : null;
+}
+
+/**
+ * Reverse-geocodes `{ lat, lng }` coordinates into a human-readable address string.
+ */
+export async function reverseGeocodeLatLng(lat, lng, { geocodingLib = null, timeoutMs = 5000 } = {}) {
+  if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lng !== 'number' || !Number.isFinite(lng)) {
+    return null;
+  }
+
+  let GeocoderCtor = getGeocoderConstructor(geocodingLib);
+  if (!GeocoderCtor && typeof window !== 'undefined' && typeof window.google?.maps?.importLibrary === 'function') {
+    try {
+      const loadedLib = await window.google.maps.importLibrary('geocoding');
+      GeocoderCtor = getGeocoderConstructor(loadedLib);
+    } catch {
+      GeocoderCtor = null;
+    }
+  }
+
+  if (!GeocoderCtor) {
+    return null;
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, timeoutMs);
+
+    const finish = (address) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(address || null);
+    };
+
+    try {
+      const geocoder = new GeocoderCtor();
+      const maybePromise = geocoder.geocode({ location: { lat, lng } }, (results, status) => {
+        if (status === 'OK' && Array.isArray(results)) {
+          finish(pickBestReverseGeocodeAddress(results));
+        } else {
+          finish(null);
+        }
+      });
+
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise
+          .then((res) => {
+            const results = Array.isArray(res?.results) ? res.results : Array.isArray(res) ? res : [];
+            finish(pickBestReverseGeocodeAddress(results));
+          })
+          .catch(() => {
+            finish(null);
+          });
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function formatGeolocationError(err) {
+  const code = err?.code;
+  const msg = String(err?.message || '').toLowerCase();
+  if (code === 1 || msg.includes('denied') || msg.includes('permission')) {
+    return 'Location permission denied. Enable location access in your browser or device settings.';
+  }
+  if (code === 3 || msg.includes('timeout')) {
+    return 'Location request timed out. Please try again.';
+  }
+  return 'Could not determine your current location.';
+}
+
+function getBrowserCurrentPosition(timeoutMs) {
+  return new Promise((resolve, reject) => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation?.getCurrentPosition) {
+      reject(new Error('Geolocation is not supported'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(resolve, reject, {
+      enableHighAccuracy: true,
+      timeout: timeoutMs,
+      maximumAge: 30000,
+    });
+  });
+}
+
+/**
+ * Resolves the user's current GPS position (Capacitor Native or Web Geolocation,
+ * falling back to `storeLocation` if provided) and reverse-geocodes it into an address.
+ */
+export async function resolveCurrentLocationAddress({
+  storeLocation = null,
+  geocodingLib = null,
+  timeoutMs = 10000,
+} = {}) {
+  let lat = null;
+  let lng = null;
+  let lastError = null;
+
+  try {
+    if (Capacitor.isNativePlatform()) {
+      const perm = await Geolocation.checkPermissions();
+      if (perm?.location !== 'granted' && perm?.coarseLocation !== 'granted') {
+        const reqPerm = await Geolocation.requestPermissions();
+        if (reqPerm?.location !== 'granted' && reqPerm?.coarseLocation !== 'granted') {
+          throw Object.assign(new Error('Location permission denied'), { code: 1 });
+        }
+      }
+      const pos = await Geolocation.getCurrentPosition({
+        enableHighAccuracy: true,
+        timeout: timeoutMs,
+        maximumAge: 30000,
+      });
+      lat = pos?.coords?.latitude ?? null;
+      lng = pos?.coords?.longitude ?? null;
+    } else {
+      const pos = await getBrowserCurrentPosition(timeoutMs);
+      lat = pos?.coords?.latitude ?? null;
+      lng = pos?.coords?.longitude ?? null;
+    }
+  } catch (err) {
+    lastError = err;
+  }
+
+  const hasLiveCoords =
+    typeof lat === 'number' && Number.isFinite(lat) && typeof lng === 'number' && Number.isFinite(lng);
+
+  if (!hasLiveCoords) {
+    if (
+      storeLocation &&
+      typeof storeLocation.lat === 'number' &&
+      Number.isFinite(storeLocation.lat) &&
+      typeof storeLocation.lng === 'number' &&
+      Number.isFinite(storeLocation.lng)
+    ) {
+      lat = storeLocation.lat;
+      lng = storeLocation.lng;
+    } else {
+      return { ok: false, error: formatGeolocationError(lastError) };
+    }
+  }
+
+  const address = await reverseGeocodeLatLng(lat, lng, { geocodingLib });
+  if (address) {
+    return { ok: true, address, lat, lng, usedFallbackCoords: false };
+  }
+
+  return {
+    ok: true,
+    address: `${lat.toFixed(6)}, ${lng.toFixed(6)}`,
+    lat,
+    lng,
+    usedFallbackCoords: true,
+  };
 }

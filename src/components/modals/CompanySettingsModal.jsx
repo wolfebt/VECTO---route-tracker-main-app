@@ -4,6 +4,7 @@ import { useToastStore } from '../../store/useToastStore';
 import { doc, getDoc, setDoc, updateDoc, deleteDoc, arrayRemove, deleteField, serverTimestamp } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { hashCompanyPassword } from '../../utils/crypto';
+import PlacesAutocompleteInput from '../common/PlacesAutocompleteInput';
 
 export default function CompanySettingsModal() {
   const { modals, closeModal, openModal, companyId, clearCompany, isDispatchView, memberPermissions, currentUser } = useAppStore();
@@ -211,12 +212,14 @@ export default function CompanySettingsModal() {
         <div className="p-4 flex-1 overflow-y-auto">
           <form onSubmit={handleSave} className="space-y-4">
             <div>
-              <label className="block text-sm font-medium text-gray-400 mb-1">Company Address</label>
-              <input 
-                type="text" 
+              <label htmlFor="company-address-input" className="block text-sm font-medium text-gray-400 mb-1">Company Address</label>
+              <PlacesAutocompleteInput
+                id="company-address-input"
                 name="address"
+                aria-label="Company Address"
                 value={formData.address}
-                onChange={handleChange}
+                onChange={(val) => setFormData((prev) => ({ ...prev, address: val }))}
+                onSelectPlace={({ address }) => setFormData((prev) => ({ ...prev, address }))}
                 disabled={!isDispatchView}
                 className="w-full bg-gray-700 text-white rounded p-2 focus:ring-2 focus:ring-blue-500 outline-none border border-gray-600 disabled:opacity-60"
                 placeholder={isDispatchView ? "123 Main St..." : "Not provided"}

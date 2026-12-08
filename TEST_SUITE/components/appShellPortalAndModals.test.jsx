@@ -25,6 +25,7 @@ const {
     polylineInstances: [],
     trafficLayerInstances: [],
     canvasOverlays: [],
+    placesLib: null,
   },
   signInWithPopupMock: vi.fn().mockResolvedValue({ user: { uid: 'u1' } }),
   signOutMock: vi.fn().mockResolvedValue(undefined),
@@ -85,7 +86,7 @@ vi.mock('@vis.gl/react-google-maps', () => ({
   Pin: () => <span data-testid="map-pin" />,
   InfoWindow: ({ children }) => <div data-testid="info-window">{children}</div>,
   useMap: () => mockMapInstance,
-  useMapsLibrary: () => null,
+  useMapsLibrary: (lib) => (lib === 'places' ? hoistedState.placesLib : null),
 }));
 vi.mock('../../src/hooks/useNotifications', () => ({
   enableNotifications: enableNotificationsMock,
@@ -195,6 +196,7 @@ describe('App Shell, Customer Tracking Portal, Company Portal, Map Overlays & Se
     hoistedState.polylineInstances = [];
     hoistedState.trafficLayerInstances = [];
     hoistedState.canvasOverlays = [];
+    hoistedState.placesLib = null;
     signInWithPopupMock.mockReset().mockResolvedValue({ user: { uid: 'u1' } });
     signOutMock.mockReset().mockResolvedValue(undefined);
     enableNotificationsMock.mockClear();
@@ -602,5 +604,98 @@ describe('App Shell, Customer Tracking Portal, Company Portal, Map Overlays & Se
     expect(localStorage.getItem('geminiApiKey')).toBe('gemini_dev_key');
     expect(docsRes.container.textContent.length).toBeGreaterThan(100);
     await docsRes.unmount();
+  });
+
+  it('CompanySettingsModal Company Address supports Places autocomplete for dispatchers and stays disabled for drivers', async () => {
+    vi.useFakeTimers();
+
+    mockFs.seedDoc('companies/comp1', {
+      name: 'Alpha Fleet',
+      createdBy: 'disp1',
+      requirePassword: false,
+    });
+    mockFs.seedDoc('companies/comp1/private/profile', {
+      address: '',
+      contactName: 'Jane',
+      phone: '555-1000',
+      email: 'ops@alpha.example',
+    });
+
+    const AutocompleteSuggestion = {
+      fetchAutocompleteSuggestions: vi.fn(async function fetchSuggestions() {
+        return {
+          suggestions: [
+            {
+              placePrediction: {
+                placeId: 'p_hq',
+                mainText: { text: 'Alpha Logistics HQ' },
+                secondaryText: { text: '450 Commerce Blvd, Austin, TX' },
+                text: { text: 'Alpha Logistics HQ, 450 Commerce Blvd, Austin, TX' },
+                toPlace: () => ({
+                  displayName: 'Alpha Logistics HQ',
+                  formattedAddress: '450 Commerce Blvd, Austin, TX',
+                  location: { lat: () => 30.25, lng: () => -97.75 },
+                  fetchFields: vi.fn(async () => undefined),
+                }),
+              },
+            },
+          ],
+        };
+      }),
+    };
+
+    hoistedState.placesLib = {
+      AutocompleteSuggestion,
+      AutocompleteSessionToken: vi.fn(function makeTok() {
+        return {};
+      }),
+    };
+
+    useAppStore.getState().setCurrentUser({ id: 'disp1', name: 'Dispatch Lead' });
+    useAppStore.getState().setCompany('comp1', 'Alpha Fleet', true);
+    useAppStore.getState().openModal('companySettings');
+
+    const compRes = await renderWithAct(<CompanySettingsModal />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const addrInput = compRes.container.querySelector('input[name="address"]');
+    expect(addrInput.getAttribute('role')).toBe('combobox');
+    expect(addrInput.disabled).toBe(false);
+
+    await changeValue(addrInput, 'Alpha Logistics');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    const optionBtn = addrInput.parentElement.querySelector('ul[role="listbox"] button');
+    expect(optionBtn).not.toBeNull();
+    await click(optionBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(addrInput.value).toBe('Alpha Logistics HQ, 450 Commerce Blvd, Austin, TX');
+
+    await submitForm(compRes.container.querySelector('form'));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockFs.getRawDoc('companies/comp1/private/profile').address).toBe(
+      'Alpha Logistics HQ, 450 Commerce Blvd, Austin, TX'
+    );
+    await compRes.unmount();
+
+    // Non-dispatcher view keeps Company Address disabled
+    useAppStore.getState().setCompany('comp1', 'Alpha Fleet', false);
+    useAppStore.getState().openModal('companySettings');
+    const driverRes = await renderWithAct(<CompanySettingsModal />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(driverRes.container.querySelector('input[name="address"]').disabled).toBe(true);
+    await driverRes.unmount();
   });
 });

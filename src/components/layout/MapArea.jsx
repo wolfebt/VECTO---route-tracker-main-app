@@ -464,6 +464,7 @@ export default function MapArea() {
         disableDefaultUI={false}
         mapId="vecto-main-map"
         colorScheme="DARK"
+        internalUsageAttributionIds={['gmp_git_agentskills_v1']}
       >
         <MapController />
         <TrafficOverlay />

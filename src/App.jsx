@@ -38,7 +38,7 @@ const FleetAnalyticsModal = React.lazy(() => import('./components/modals/FleetAn
 import { Settings, Map, List, FileText, LayoutDashboard } from 'lucide-react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 
-const GOOGLE_MAPS_LIBRARIES = ['places'];
+const GOOGLE_MAPS_LIBRARIES = ['places', 'geocoding'];
 
 function AuthenticatedApp() {
   const { isAuthReady, mobileView, setMobileView, showSplash, fadeSplash, setShowSplash, setFadeSplash, mainView, setMainView } = useAppStore();

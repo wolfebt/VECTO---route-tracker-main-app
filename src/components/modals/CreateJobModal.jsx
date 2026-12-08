@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import { useAppStore } from '../../store/useAppStore';
 import { useToastStore } from '../../store/useToastStore';
 import { useActiveDrivers, useCompany, useJobs, useVehicles } from '../../hooks/useFirebase';
@@ -11,8 +12,9 @@ import {
   geocodeAddressCached,
   rankDriversByProximity,
 } from '../../utils/proximityDispatch';
+import { resolveCurrentLocationAddress } from '../../utils/placesAutocomplete';
 import PlacesAutocompleteInput from '../common/PlacesAutocompleteInput';
-import { Clock, MapPin, Star, Truck, Zap } from 'lucide-react';
+import { Clock, Loader2, LocateFixed, MapPin, Star, Truck, Zap } from 'lucide-react';
 
 const MAX_STOPS = 25;
 
@@ -99,6 +101,19 @@ export default function CreateJobModal() {
   const [jobStatus, setJobStatus] = useState('unassigned');
   const [matrixOverrides, setMatrixOverrides] = useState({});
   const [fetchingEtas, setFetchingEtas] = useState(false);
+  const [locatingOrigin, setLocatingOrigin] = useState(false);
+
+  const geocodingLib = useMapsLibrary('geocoding');
+  const mountedRef = useRef(true);
+  const modalOpenRef = useRef(Boolean(modals.createJob));
+  modalOpenRef.current = Boolean(modals.createJob);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const modalData = modals.createJob;
   const isEditing = typeof modalData === 'object' && modalData.editMode === true;
@@ -207,10 +222,38 @@ export default function CreateJobModal() {
     }
   };
 
+  const handleUseCurrentLocation = async () => {
+    if (locatingOrigin) return;
+    setLocatingOrigin(true);
+    try {
+      const result = await resolveCurrentLocationAddress({
+        storeLocation: useAppStore.getState().currentLocation,
+        geocodingLib,
+      });
+      if (!mountedRef.current || !modalOpenRef.current) return;
+      if (!result.ok) {
+        addToast(result.error || 'Could not determine your current location.', 'error');
+        return;
+      }
+      setOrigin(result.address);
+      setOriginCoords({ lat: result.lat, lng: result.lng });
+      setMatrixOverrides({});
+      addToast(
+        result.usedFallbackCoords
+          ? 'Start address set to current GPS coordinates'
+          : 'Start address set to current location',
+        'success'
+      );
+    } finally {
+      if (mountedRef.current) setLocatingOrigin(false);
+    }
+  };
+
   useEffect(() => {
      let cancelled = false;
      if (modals.createJob) {
         setMatrixOverrides({});
+        setLocatingOrigin(false);
         if (isEditing && editingJob) {
            setName(editingJob.jobName || '');
            setOrigin(editingJob.origin || '');
@@ -396,7 +439,23 @@ export default function CreateJobModal() {
             </div>
 
             <div>
-              <label htmlFor="job-origin-input" className="block text-sm font-bold text-gray-300 uppercase mb-1">Origin Address *</label>
+              <div className="flex justify-between items-end mb-1">
+                <label htmlFor="job-origin-input" className="block text-sm font-bold text-gray-300 uppercase">Origin Address *</label>
+                <button
+                  type="button"
+                  onClick={handleUseCurrentLocation}
+                  disabled={locatingOrigin}
+                  className="flex items-center space-x-1 text-xs bg-sky-600/25 hover:bg-sky-600/40 text-sky-300 border border-sky-500/40 px-2.5 py-1 rounded-lg transition-colors font-medium cursor-pointer disabled:opacity-50"
+                  title="Fill start address with your current GPS location"
+                >
+                  {locatingOrigin ? (
+                    <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <LocateFixed size={12} aria-hidden="true" />
+                  )}
+                  <span>{locatingOrigin ? 'Locating...' : 'Current Location'}</span>
+                </button>
+              </div>
               <PlacesAutocompleteInput 
                  id="job-origin-input"
                  aria-label="Origin Address"
@@ -411,6 +470,8 @@ export default function CreateJobModal() {
                    setOriginCoords(typeof lat === 'number' && typeof lng === 'number' ? { lat, lng } : null);
                    setMatrixOverrides({});
                  }}
+                 onUseCurrentLocation={handleUseCurrentLocation}
+                 isLocating={locatingOrigin}
                  placeholder="Start Address" 
                  className="w-full bg-gray-700 text-white rounded p-2 focus:ring-2 focus:ring-blue-500 outline-none border border-gray-600" 
                  required 

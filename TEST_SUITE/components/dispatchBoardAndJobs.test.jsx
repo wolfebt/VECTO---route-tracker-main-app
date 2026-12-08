@@ -24,11 +24,16 @@ const {
   hoistedState: {
     mockFs: null,
     placesLib: null,
+    geocodingLib: null,
   },
   storageUploadBytes: vi.fn().mockResolvedValue({}),
   storageGetDownloadURL: vi.fn().mockResolvedValue('https://storage.example/pod-asset.png'),
   storageRef: vi.fn((_s, path) => ({ fullPath: path })),
-  useMapsLibraryMock: vi.fn((lib) => (lib === 'places' ? hoistedState.placesLib : null)),
+  useMapsLibraryMock: vi.fn((lib) => {
+    if (lib === 'places') return hoistedState.placesLib;
+    if (lib === 'geocoding') return hoistedState.geocodingLib;
+    return null;
+  }),
 }));
 
 vi.mock('firebase/firestore', async () => {
@@ -77,6 +82,7 @@ import DriverRosterModal from '../../src/components/modals/DriverRosterModal';
 
 describe('OperationsBoard, Jobs, Routing Inputs, Geofence, POD & Roster UI', () => {
   const mockFs = hoistedState.mockFs;
+  const originalGeolocationDescriptor = Object.getOwnPropertyDescriptor(navigator, 'geolocation');
 
   beforeEach(() => {
     resetAppAndToastStores();
@@ -88,6 +94,7 @@ describe('OperationsBoard, Jobs, Routing Inputs, Geofence, POD & Roster UI', () 
     storageGetDownloadURL.mockClear();
     storageRef.mockClear();
     hoistedState.placesLib = null;
+    hoistedState.geocodingLib = null;
     resetPlacesAutocompleteState();
     window.confirm = vi.fn(() => true);
     delete window.google;
@@ -96,6 +103,11 @@ describe('OperationsBoard, Jobs, Routing Inputs, Geofence, POD & Roster UI', () 
   afterEach(() => {
     vi.useRealTimers();
     delete window.google;
+    if (originalGeolocationDescriptor) {
+      Object.defineProperty(navigator, 'geolocation', originalGeolocationDescriptor);
+    } else {
+      delete navigator.geolocation;
+    }
   });
 
   it('OperationsBoard renders 4 columns, filters jobs, quick-assigns Next with vehicle, approves pending, drags/drops, and archives completed', async () => {
@@ -986,5 +998,205 @@ describe('OperationsBoard, Jobs, Routing Inputs, Geofence, POD & Roster UI', () 
     expect(mockFs.getRawDoc('companies/comp1/members/drv1').rosterOrder).toBe(1);
 
     await unmount();
+  });
+
+  it('CreateJobModal Current Location button & dropdown option reverse-geocode GPS, fall back to coords, and handle geolocation errors', async () => {
+    const getCurrentPositionMock = vi.fn((success) =>
+      success({ coords: { latitude: 30.2672, longitude: -97.7431 } })
+    );
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition: getCurrentPositionMock },
+    });
+
+    const reverseGeocodeMock = vi.fn((req, cb) => {
+      if (req.location) {
+        cb(
+          [
+            {
+              types: ['locality'],
+              formatted_address: 'Austin, TX, USA',
+            },
+            {
+              types: ['street_address'],
+              formatted_address: '1100 Congress Ave, Austin, TX 78701, USA',
+            },
+          ],
+          'OK'
+        );
+        return;
+      }
+      cb([], 'ZERO_RESULTS');
+    });
+
+    hoistedState.geocodingLib = {
+      Geocoder: function makeGeocoder() {
+        return { geocode: reverseGeocodeMock };
+      },
+    };
+
+    useAppStore.getState().setCurrentUser({ id: 'disp1', name: 'Dispatch' });
+    useAppStore.getState().setCompany('comp1', 'Alpha', true);
+    useAppStore.getState().setMembers([
+      { id: 'drv1', name: 'Alex', onDutyStatus: 'on_duty', rosterOrder: 1 },
+    ]);
+    useAppStore.getState().setActiveDrivers([
+      {
+        id: 'drv1',
+        name: 'Alex',
+        location: { latitude: 30.28, longitude: -97.74 },
+        timestamp: Date.now(),
+      },
+    ]);
+    useAppStore.getState().openModal('createJob');
+
+    const { container, unmount } = await renderWithAct(<CreateJobModal />);
+    const originInput = container.querySelector('input[placeholder="Start Address"]');
+    const currentLocBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Current Location')
+    );
+    expect(currentLocBtn).toBeDefined();
+
+    await click(currentLocBtn);
+    await flushPromises();
+
+    expect(getCurrentPositionMock).toHaveBeenCalledTimes(1);
+    expect(reverseGeocodeMock).toHaveBeenCalledWith(
+      { location: { lat: 30.2672, lng: -97.7431 } },
+      expect.any(Function)
+    );
+    expect(originInput.value).toBe('1100 Congress Ave, Austin, TX 78701, USA');
+    expect(container.textContent).toContain('mi');
+
+    // Submit with resolved origin and verify persisted origin address
+    await changeValue(container.querySelector('#create-job-form input[type="text"]'), 'GPS Start Run');
+    await changeValue(container.querySelector('input[placeholder="Stop 1 Address"]'), '200 South Ave, Austin, TX');
+    await submitForm(container.querySelector('#create-job-form'));
+    await flushPromises();
+
+    const created = Array.from(mockFs.store.entries()).find(([p]) =>
+      p.startsWith('companies/comp1/jobs/')
+    );
+    expect(created[1].origin).toBe('1100 Congress Ave, Austin, TX 78701, USA');
+
+    // Reopen modal: focusing empty Start Address opens "Use Current Location" in dropdown, falls back to coords without Geocoder
+    hoistedState.geocodingLib = null;
+    delete window.google;
+    await act(async () => {
+      useAppStore.getState().openModal('createJob');
+    });
+    const reopened = await renderWithAct(<CreateJobModal />);
+    const reopenedOrigin = reopened.container.querySelector('input[placeholder="Start Address"]');
+    await act(async () => {
+      reopenedOrigin.focus();
+      reopenedOrigin.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+    });
+    const dropdownUseLocBtn = reopenedOrigin.parentElement.querySelector('ul[role="listbox"] button');
+    expect(dropdownUseLocBtn).not.toBeNull();
+    expect(dropdownUseLocBtn.textContent).toContain('Use Current Location');
+
+    await click(dropdownUseLocBtn);
+    await flushPromises();
+    expect(reopenedOrigin.value).toBe('30.267200, -97.743100');
+    expect(
+      useToastStore.getState().toasts.some((t) => t.message.includes('current GPS coordinates'))
+    ).toBe(true);
+
+    // Geolocation denial with no store fallback shows error toast and resets button
+    getCurrentPositionMock.mockImplementationOnce((_ok, errCb) =>
+      errCb({ code: 1, message: 'User denied Geolocation' })
+    );
+    useAppStore.getState().setCurrentLocation(null);
+    const btn2 = Array.from(reopened.container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Current Location')
+    );
+    await click(btn2);
+    await flushPromises();
+    expect(
+      useToastStore.getState().toasts.some((t) => t.message.includes('Location permission denied'))
+    ).toBe(true);
+    expect(btn2.disabled).toBe(false);
+
+    await reopened.unmount();
+    await unmount();
+  });
+
+  it('PlacesAutocompleteInput respects disabled state and ignores Enter during IME composition', async () => {
+    vi.useFakeTimers();
+
+    const fetchAutocompleteSuggestions = vi.fn(async () => ({
+      suggestions: [
+        {
+          placePrediction: {
+            placeId: 'p1',
+            mainText: { text: 'Austin Hub' },
+            secondaryText: { text: '100 Main St' },
+            text: { text: 'Austin Hub, 100 Main St' },
+            toPlace: () => ({
+              displayName: 'Austin Hub',
+              formattedAddress: '100 Main St',
+              location: { lat: () => 30.2, lng: () => -97.7 },
+              fetchFields: vi.fn(async () => undefined),
+            }),
+          },
+        },
+      ],
+    }));
+
+    hoistedState.placesLib = {
+      AutocompleteSuggestion: { fetchAutocompleteSuggestions },
+      AutocompleteSessionToken: vi.fn(function makeTok() {
+        return {};
+      }),
+    };
+
+    const onSelectPlace = vi.fn();
+    const disabledView = await renderWithAct(
+      <PlacesAutocompleteInput
+        value=""
+        disabled
+        onChange={vi.fn()}
+        onSelectPlace={onSelectPlace}
+        onUseCurrentLocation={vi.fn()}
+        placeholder="Disabled Address"
+      />
+    );
+    const disabledInput = disabledView.container.querySelector('input');
+    expect(disabledInput.disabled).toBe(true);
+    await act(async () => {
+      disabledInput.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+    });
+    expect(disabledView.container.querySelector('ul[role="listbox"]')).toBeNull();
+    await changeValue(disabledInput, 'Austin');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(fetchAutocompleteSuggestions).not.toHaveBeenCalled();
+    await disabledView.unmount();
+
+    // Enabled input ignores Enter during IME composition
+    const imeView = await renderWithAct(
+      <PlacesAutocompleteInput
+        value="Austin"
+        onChange={vi.fn()}
+        onSelectPlace={onSelectPlace}
+        placeholder="IME Address"
+      />
+    );
+    const imeInput = imeView.container.querySelector('input');
+    await changeValue(imeInput, 'Austin');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => {
+      imeInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    await act(async () => {
+      const imeEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true });
+      Object.defineProperty(imeEnter, 'isComposing', { value: true });
+      imeInput.dispatchEvent(imeEnter);
+    });
+    expect(onSelectPlace).not.toHaveBeenCalled();
+    await imeView.unmount();
   });
 });

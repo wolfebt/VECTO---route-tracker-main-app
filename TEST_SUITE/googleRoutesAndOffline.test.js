@@ -146,6 +146,72 @@ describe('googleRoutesAdapter, imageCompression & offlineQueue', () => {
     ).rejects.toThrow('No Google Maps routing service available');
   });
 
+  it('does not invoke lazy getDirectionsService or DirectionsService constructor when Route.computeRoutes succeeds', async () => {
+    const computeRoutes = vi.fn().mockResolvedValue({
+      routes: [
+        {
+          path: [{ lat: 30.1, lng: -97.7 }, { lat: 30.2, lng: -97.6 }],
+          distanceMeters: 1609,
+          durationMillis: 300000,
+          staticDurationMillis: 300000,
+          legs: [{ startLocation: { lat: 30.1, lng: -97.7 }, endLocation: { lat: 30.2, lng: -97.6 }, steps: [] }],
+        },
+      ],
+    });
+    const dsCtorSpy = vi.fn();
+    const getDirectionsService = vi.fn(() => ({ route: vi.fn() }));
+
+    const okResult = await computeFleetRoute({
+      routesLibrary: {
+        Route: { computeRoutes },
+        DirectionsService: dsCtorSpy,
+      },
+      getDirectionsService,
+      origin: 'Austin, TX',
+      destination: 'Round Rock, TX',
+    });
+
+    expect(okResult.source).toBe('routes_v2');
+    expect(getDirectionsService).not.toHaveBeenCalled();
+    expect(dsCtorSpy).not.toHaveBeenCalled();
+
+    // Now force a permission error and verify lazy fallback is invoked only on failure
+    computeRoutes.mockRejectedValueOnce(new Error('PERMISSION_DENIED: Routes API blocked'));
+    const fallbackRoute = vi.fn().mockResolvedValue({
+      routes: [
+        {
+          overview_path: [{ lat: () => 30.1, lng: () => -97.7 }],
+          waypoint_order: [],
+          legs: [
+            {
+              distance: { value: 1609 },
+              duration: { value: 300 },
+              start_location: { lat: () => 30.1, lng: () => -97.7 },
+              end_location: { lat: () => 30.2, lng: () => -97.6 },
+              steps: [],
+            },
+          ],
+        },
+      ],
+    });
+    getDirectionsService.mockReturnValueOnce({ route: fallbackRoute });
+
+    const fallbackResult = await computeFleetRoute({
+      routesLibrary: {
+        Route: { computeRoutes },
+        DirectionsService: dsCtorSpy,
+      },
+      getDirectionsService,
+      origin: 'Austin, TX',
+      destination: 'Round Rock, TX',
+    });
+
+    expect(fallbackResult.source).toBe('directions_legacy');
+    expect(getDirectionsService).toHaveBeenCalledTimes(1);
+    expect(fallbackRoute).toHaveBeenCalledTimes(1);
+    expect(dsCtorSpy).not.toHaveBeenCalled();
+  });
+
   it('round-trips blobs through base64 data URLs and compresses raster images via canvas', async () => {
     const original = new Blob(['vecto-pod-payload'], { type: 'text/plain' });
     const dataUrl = await blobToDataUrl(original);

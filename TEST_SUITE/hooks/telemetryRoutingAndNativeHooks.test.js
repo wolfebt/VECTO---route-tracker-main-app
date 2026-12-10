@@ -358,14 +358,16 @@ describe('telemetry, routing, weather, notifications, car bridge, and native hoo
         },
       },
     };
+    const dsSpy = vi.fn(function makeDS() {
+      return { route: vi.fn() };
+    });
+    const drSpy = vi.fn(function makeDR() {
+      return rendererInstance;
+    });
     hoistedState.routesLibrary = {
       Route: { computeRoutes: vi.fn() },
-      DirectionsService: function makeDS() {
-        return { route: vi.fn() };
-      },
-      DirectionsRenderer: function makeDR() {
-        return rendererInstance;
-      },
+      DirectionsService: dsSpy,
+      DirectionsRenderer: drSpy,
     };
     hoistedState.geometryLibrary = {
       poly: {
@@ -441,6 +443,8 @@ describe('telemetry, routing, weather, notifications, car bridge, and native hoo
 
     expect(computeFleetRouteMock).toHaveBeenCalledTimes(2);
     expect(useToastStore.getState().toasts.some((t) => t.message.includes('Detour detected'))).toBe(true);
+    expect(dsSpy).not.toHaveBeenCalled();
+    expect(drSpy).not.toHaveBeenCalled();
 
     await unmount();
   });

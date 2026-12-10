@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback } from 'react';
+import { useEffect, useRef, useCallback } from 'react';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -14,8 +14,8 @@ import { computeFleetRoute } from '../utils/googleRoutesAdapter';
 export function useDirections({ map, selectedJobId, jobs }) {
   const routesLibrary = useMapsLibrary('routes');
   const geometryLibrary = useMapsLibrary('geometry');
-  const [directionsService, setDirectionsService] = useState(null);
-  const [directionsRenderer, setDirectionsRenderer] = useState(null);
+  const directionsServiceRef = useRef(null);
+  const directionsRendererRef = useRef(null);
 
   const setRouteInfo = useAppStore(state => state.setRouteInfo);
   const colors = useAppStore(state => state.colors);
@@ -130,22 +130,35 @@ export function useDirections({ map, selectedJobId, jobs }) {
     });
   }, [setRouteInfo]);
 
-  // 1. Initialize Directions Service and Renderer
+  const getLegacyDirectionsService = useCallback(() => {
+    if (!directionsServiceRef.current && routesLibrary?.DirectionsService) {
+      directionsServiceRef.current = new routesLibrary.DirectionsService();
+    }
+    return directionsServiceRef.current;
+  }, [routesLibrary]);
+
+  const getLegacyDirectionsRenderer = useCallback(() => {
+    if (!directionsRendererRef.current && routesLibrary?.DirectionsRenderer && map) {
+      directionsRendererRef.current = new routesLibrary.DirectionsRenderer({
+        map,
+        suppressMarkers: false,
+        preserveViewport: true,
+        polylineOptions: { strokeColor: 'transparent', strokeOpacity: 0 }
+      });
+    }
+    return directionsRendererRef.current;
+  }, [routesLibrary, map]);
+
+  // 1. Cleanup legacy Directions & custom markers on map/library unmount
   useEffect(() => {
     if (!routesLibrary || !map) return;
 
-    const ds = routesLibrary.DirectionsService ? new routesLibrary.DirectionsService() : null;
-    const dr = new routesLibrary.DirectionsRenderer({ 
-      map,
-      suppressMarkers: false,
-      preserveViewport: true,
-      polylineOptions: { strokeColor: 'transparent', strokeOpacity: 0 }
-    });
-    setDirectionsService(ds);
-    setDirectionsRenderer(dr);
-
     return () => {
-      dr.setMap(null);
+      if (directionsRendererRef.current) {
+        directionsRendererRef.current.setMap(null);
+        directionsRendererRef.current = null;
+      }
+      directionsServiceRef.current = null;
       clearCustomMarkers();
       if (offRoutePolyRef.current) {
         offRoutePolyRef.current.setMap(null);
@@ -156,10 +169,10 @@ export function useDirections({ map, selectedJobId, jobs }) {
 
   // 2. Primary Route Calculation & Waypoint Order Persistence
   useEffect(() => {
-    if (!routesLibrary || !directionsRenderer) return;
+    if (!routesLibrary || !map) return;
 
     if (!selectedJobId) {
-      directionsRenderer.setMap(null);
+      directionsRendererRef.current?.setMap(null);
       clearCustomMarkers();
       lastRouteSignature.current = null;
       lastFittedJobIdRef.current = null;
@@ -168,7 +181,7 @@ export function useDirections({ map, selectedJobId, jobs }) {
 
     const job = jobs.find(j => j.id === selectedJobId);
     if (!job) {
-      directionsRenderer.setMap(null);
+      directionsRendererRef.current?.setMap(null);
       clearCustomMarkers();
       lastRouteSignature.current = null;
       lastFittedJobIdRef.current = null;
@@ -177,7 +190,7 @@ export function useDirections({ map, selectedJobId, jobs }) {
 
     const allStops = normalizeJobStops(job);
     if (allStops.length === 0) {
-      directionsRenderer.setMap(null);
+      directionsRendererRef.current?.setMap(null);
       clearCustomMarkers();
       return;
     }
@@ -227,7 +240,7 @@ export function useDirections({ map, selectedJobId, jobs }) {
 
     computeFleetRoute({
       routesLibrary,
-      directionsService,
+      getDirectionsService: getLegacyDirectionsService,
       origin: routeOrigin,
       destination: finalDest,
       waypoints,
@@ -235,12 +248,15 @@ export function useDirections({ map, selectedJobId, jobs }) {
     }).then((normalized) => {
       if (cancelled) return;
       if (normalized.source === 'routes_v2') {
-        directionsRenderer.setMap(null);
+        directionsRendererRef.current?.setMap(null);
         renderCustomStopMarkers(map, normalized, routeOrigin);
       } else {
         clearCustomMarkers();
-        directionsRenderer.setMap(map);
-        directionsRenderer.setDirections(normalized.rawDirectionsResponse);
+        const dr = getLegacyDirectionsRenderer();
+        if (dr) {
+          dr.setMap(map);
+          dr.setDirections(normalized.rawDirectionsResponse);
+        }
       }
       lastRouteSignature.current = currentSignature;
 
@@ -287,7 +303,7 @@ export function useDirections({ map, selectedJobId, jobs }) {
         toastMsg = "Directions request denied: Ensure Billing and Routes/Directions APIs are enabled in Google Cloud Console, and check domain restrictions.";
       }
       useToastStore.getState().addToast(toastMsg, "error");
-      directionsRenderer.setMap(null);
+      directionsRendererRef.current?.setMap(null);
       clearCustomMarkers();
     });
 
@@ -295,11 +311,11 @@ export function useDirections({ map, selectedJobId, jobs }) {
       cancelled = true;
     };
 
-  }, [selectedJobId, jobs, routesLibrary, directionsService, directionsRenderer, colors, map, companyId, currentUser?.id, isDispatchView, applyNormalizedRoute, clearCustomMarkers, renderCustomStopMarkers]);
+  }, [selectedJobId, jobs, routesLibrary, getLegacyDirectionsService, getLegacyDirectionsRenderer, colors, map, companyId, currentUser?.id, isDispatchView, applyNormalizedRoute, clearCustomMarkers, renderCustomStopMarkers]);
 
   // 3. Live Detour / Off-Route Recalculation Monitor (skips already-completed stops)
   useEffect(() => {
-    if (!geometryLibrary || !routesLibrary || !directionsRenderer || !selectedJobId || !currentLocation) return;
+    if (!geometryLibrary || !routesLibrary || !map || !selectedJobId || !currentLocation) return;
     const job = jobs.find(j => j.id === selectedJobId);
     if (!job || job.status !== 'in-progress') return;
 
@@ -343,19 +359,22 @@ export function useDirections({ map, selectedJobId, jobs }) {
 
             computeFleetRoute({
               routesLibrary,
-              directionsService,
+              getDirectionsService: getLegacyDirectionsService,
               origin: currentPoint,
               destination: finalDest,
               waypoints,
               optimizeWaypoints: !hasCompletedSome && waypoints.length > 0 ? job.optimizeRoute !== false : false,
             }).then((normalized) => {
               if (normalized.source === 'routes_v2') {
-                directionsRenderer.setMap(null);
+                directionsRendererRef.current?.setMap(null);
                 renderCustomStopMarkers(map, normalized, currentPoint);
               } else {
                 clearCustomMarkers();
-                directionsRenderer.setMap(map);
-                directionsRenderer.setDirections(normalized.rawDirectionsResponse);
+                const dr = getLegacyDirectionsRenderer();
+                if (dr) {
+                  dr.setMap(map);
+                  dr.setDirections(normalized.rawDirectionsResponse);
+                }
               }
               applyNormalizedRoute(normalized, job, job.routeColor || colors[0], true, allStops);
             }).catch(err => {
@@ -369,7 +388,7 @@ export function useDirections({ map, selectedJobId, jobs }) {
     } catch (err) {
       console.warn("Off-route calculation error:", err);
     }
-  }, [currentLocation, geometryLibrary, routesLibrary, directionsService, directionsRenderer, map, selectedJobId, jobs, colors, applyNormalizedRoute, clearCustomMarkers, renderCustomStopMarkers]);
+  }, [currentLocation, geometryLibrary, routesLibrary, getLegacyDirectionsService, getLegacyDirectionsRenderer, map, selectedJobId, jobs, colors, applyNormalizedRoute, clearCustomMarkers, renderCustomStopMarkers]);
 
-  return { directionsService, directionsRenderer };
+  return { directionsService: directionsServiceRef.current, directionsRenderer: directionsRendererRef.current };
 }

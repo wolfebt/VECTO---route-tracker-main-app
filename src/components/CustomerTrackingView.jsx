@@ -4,6 +4,7 @@ import { APIProvider, AdvancedMarker, Map, Pin, useMap, useMapsLibrary } from '@
 import { CheckCircle2, Clock, MapPin, Navigation, PackageCheck, ShieldCheck, Truck, AlertTriangle } from 'lucide-react';
 import { db } from '../firebase';
 import { haversineMiles } from '../utils/stops';
+import { computeFleetRoute } from '../utils/googleRoutesAdapter';
 
 function formatElapsed(updatedAt) {
   if (!updatedAt) return 'Awaiting telemetry';
@@ -29,9 +30,9 @@ function getStatusStepIndex(status, stopsSummary = []) {
 function CustomerTrackingMap({ trackingData, onLiveEstimate }) {
   const map = useMap();
   const routesLibrary = useMapsLibrary('routes');
-  const [renderer, setRenderer] = useState(null);
   const [resolvedDestCoords, setResolvedDestCoords] = useState(null);
-  const serviceRef = useRef(null);
+  const routePolylineRef = useRef(null);
+  const legacyServiceRef = useRef(null);
   const lastCalcRef = useRef({ ts: 0, lat: null, lng: null, dest: '' });
   const hasFitBoundsRef = useRef(false);
 
@@ -43,20 +44,12 @@ function CustomerTrackingMap({ trackingData, onLiveEstimate }) {
 
   useEffect(() => {
     if (!routesLibrary || !map) return;
-    serviceRef.current = new routesLibrary.DirectionsService();
-    const dr = new routesLibrary.DirectionsRenderer({
-      map,
-      suppressMarkers: true,
-      polylineOptions: {
-        strokeColor: '#38bdf8',
-        strokeWeight: 5,
-        strokeOpacity: 0.9
-      }
-    });
-    setRenderer(dr);
     return () => {
-      dr.setMap(null);
-      setRenderer(null);
+      if (routePolylineRef.current) {
+        routePolylineRef.current.setMap(null);
+        routePolylineRef.current = null;
+      }
+      legacyServiceRef.current = null;
     };
   }, [routesLibrary, map]);
 
@@ -84,7 +77,11 @@ function CustomerTrackingMap({ trackingData, onLiveEstimate }) {
 
   // Throttled live route + traffic ETA calculation (<= once per 60s or >=0.25 mi moved)
   useEffect(() => {
-    if (!renderer || !serviceRef.current || isTerminal || !driverLoc) return;
+    if (isTerminal) {
+      routePolylineRef.current?.setMap(null);
+      return;
+    }
+    if (!map || !routesLibrary || !driverLoc) return;
     const destinationTarget = destCoords || destAddr;
     if (!destinationTarget) return;
 
@@ -104,28 +101,40 @@ function CustomerTrackingMap({ trackingData, onLiveEstimate }) {
     lastCalcRef.current = { ts: now, lat: driverLoc.lat, lng: driverLoc.lng, dest: destKey };
     let cancelled = false;
 
-    serviceRef.current.route({
+    computeFleetRoute({
+      routesLibrary,
+      getDirectionsService: () => {
+        if (!legacyServiceRef.current && routesLibrary?.DirectionsService) {
+          legacyServiceRef.current = new routesLibrary.DirectionsService();
+        }
+        return legacyServiceRef.current;
+      },
       origin: driverLoc,
       destination: destinationTarget,
-      travelMode: 'DRIVING',
-      drivingOptions: {
-        departureTime: new Date(),
-        trafficModel: 'bestguess'
-      }
-    }).then((response) => {
-      if (cancelled || !response?.routes?.length) return;
-      renderer.setDirections(response);
-      const leg = response.routes[0]?.legs?.[0];
-      if (!leg) return;
-      if (!hasProvidedDestCoords && leg.end_location) {
-        const endLat = typeof leg.end_location.lat === 'function' ? leg.end_location.lat() : leg.end_location.lat;
-        const endLng = typeof leg.end_location.lng === 'function' ? leg.end_location.lng() : leg.end_location.lng;
-        if (typeof endLat === 'number' && typeof endLng === 'number') {
-          setResolvedDestCoords({ lat: endLat, lng: endLng });
+    }).then((normalized) => {
+      if (cancelled || !normalized) return;
+
+      if (window.google?.maps?.Polyline && normalized.overviewPath?.length > 0) {
+        if (!routePolylineRef.current) {
+          routePolylineRef.current = new window.google.maps.Polyline({
+            map,
+            path: normalized.overviewPath,
+            strokeColor: '#38bdf8',
+            strokeWeight: 5,
+            strokeOpacity: 0.9,
+          });
+        } else {
+          routePolylineRef.current.setPath(normalized.overviewPath);
+          routePolylineRef.current.setMap(map);
         }
       }
-      const secs = leg.duration_in_traffic?.value || leg.duration?.value || 0;
-      const meters = leg.distance?.value || 0;
+
+      if (!hasProvidedDestCoords && normalized.destinationCoords) {
+        setResolvedDestCoords(normalized.destinationCoords);
+      }
+
+      const secs = normalized.totalSeconds || 0;
+      const meters = normalized.totalMeters || 0;
       const h = Math.floor(secs / 3600);
       const m = Math.max(1, Math.round((secs % 3600) / 60));
       const eta = h > 0 ? `${h}h ${m}m` : `${m}m`;
@@ -138,7 +147,7 @@ function CustomerTrackingMap({ trackingData, onLiveEstimate }) {
     return () => {
       cancelled = true;
     };
-  }, [renderer, isTerminal, driverLoc, destCoords, destAddr, hasProvidedDestCoords, onLiveEstimate]);
+  }, [map, routesLibrary, isTerminal, driverLoc, destCoords, destAddr, hasProvidedDestCoords, onLiveEstimate]);
 
   const fallbackCenter = driverLoc || destCoords || { lat: 39.8283, lng: -98.5795 };
 

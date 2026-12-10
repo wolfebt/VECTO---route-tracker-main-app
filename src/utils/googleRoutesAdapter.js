@@ -204,12 +204,28 @@ function normalizeLegacyDirections(response) {
 
 export async function computeFleetRoute({
   routesLibrary,
-  directionsService,
+  directionsService = null,
+  getDirectionsService = null,
   origin,
   destination,
   waypoints = [],
   optimizeWaypoints = false,
 }) {
+  const resolveLegacyDirectionsService = () => {
+    if (directionsService?.route) return directionsService;
+    if (typeof getDirectionsService === 'function') {
+      const resolved = getDirectionsService();
+      if (resolved?.route) return resolved;
+    }
+    if (routesLibrary?.DirectionsService) {
+      return new routesLibrary.DirectionsService();
+    }
+    if (typeof window !== 'undefined' && window.google?.maps?.DirectionsService) {
+      return new window.google.maps.DirectionsService();
+    }
+    return null;
+  };
+
   const canTryModern = Boolean(!modernRoutesBlocked && routesLibrary?.Route?.computeRoutes);
 
   if (canTryModern) {
@@ -247,17 +263,34 @@ export async function computeFleetRoute({
       if (/PERMISSION_DENIED|ApiTargetBlocked|not enabled|API_KEY|has not been used/i.test(msg)) {
         modernRoutesBlocked = true;
       }
-      if (!directionsService?.route) {
+      const fallbackService = resolveLegacyDirectionsService();
+      if (!fallbackService?.route) {
         throw err;
       }
+      const response = await fallbackService.route({
+        origin,
+        destination,
+        waypoints,
+        optimizeWaypoints,
+        travelMode: 'DRIVING',
+        drivingOptions: {
+          departureTime: new Date(),
+        },
+      });
+      const normalized = normalizeLegacyDirections(response);
+      if (!normalized) {
+        throw new Error('No routes returned from DirectionsService.');
+      }
+      return normalized;
     }
   }
 
-  if (!directionsService?.route) {
+  const fallbackService = resolveLegacyDirectionsService();
+  if (!fallbackService?.route) {
     throw new Error('No Google Maps routing service available.');
   }
 
-  const response = await directionsService.route({
+  const response = await fallbackService.route({
     origin,
     destination,
     waypoints,

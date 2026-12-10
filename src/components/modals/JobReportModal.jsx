@@ -5,6 +5,7 @@ import { db } from '../../firebase';
 import { collection, query, getDocs } from 'firebase/firestore';
 import { normalizeJobStops, computePathMiles, evaluateStopSla } from '../../utils/stops';
 import { toMillisSafe } from '../../utils/formatters';
+import { computeFleetRoute } from '../../utils/googleRoutesAdapter';
 import { Printer, ExternalLink } from 'lucide-react';
 
 const isPdfReceipt = (exp) => /\.pdf(\?|$)/i.test(exp?.receiptUrl || '');
@@ -233,49 +234,50 @@ export default function JobReportModal() {
     }
 
     const dests = job.destinations || (job.destination ? [job.destination] : []);
-    if (!job.origin || dests.length === 0 || !window.google?.maps?.DirectionsService) {
+    if (!job.origin || dests.length === 0 || !window.google?.maps) {
       setLocalRouteInfo(null);
       return;
     }
 
     let cancelled = false;
-    const ds = new window.google.maps.DirectionsService();
     const waypoints = dests.length > 1 ? dests.slice(0, -1).map(loc => ({ location: loc, stopover: true })) : [];
     const finalDest = dests[dests.length - 1];
 
-    ds.route({
-      origin: job.origin,
-      destination: finalDest,
-      waypoints,
-      optimizeWaypoints: waypoints.length > 0 ? job.optimizeRoute !== false : false,
-      travelMode: 'DRIVING',
-    }).then((response) => {
-      if (cancelled || !response.routes?.length) return;
-      const route = response.routes[0];
-      let totalSeconds = 0;
-      let totalMeters = 0;
-      route.legs.forEach((leg) => {
-        totalSeconds += leg.duration?.value || 0;
-        totalMeters += leg.distance?.value || 0;
-      });
-      const totalMiles = (totalMeters * 0.000621371).toFixed(1);
-      const h = Math.floor(totalSeconds / 3600);
-      const m = Math.floor((totalSeconds % 3600) / 60);
-      const steps = route.legs
-        .flatMap((leg) => leg.steps || [])
-        .map((step) => (step.instructions ? step.instructions.replace(/<[^>]*>?/gm, '') : ''))
-        .filter(Boolean);
+    (async () => {
+      try {
+        const routesLibrary =
+          window.google?.maps?.routes ||
+          (typeof window.google?.maps?.importLibrary === 'function'
+            ? await window.google.maps.importLibrary('routes')
+            : null);
 
-      setLocalRouteInfo({
-        jobId: job.id,
-        distance: `${totalMiles} mi`,
-        duration: h > 0 ? `${h}h ${m}m` : `${m}m`,
-        overviewPath: route.overview_path || [],
-        steps,
-      });
-    }).catch(() => {
-      if (!cancelled) setLocalRouteInfo(null);
-    });
+        const normalized = await computeFleetRoute({
+          routesLibrary,
+          origin: job.origin,
+          destination: finalDest,
+          waypoints,
+          optimizeWaypoints: waypoints.length > 0 ? job.optimizeRoute !== false : false,
+        });
+
+        if (cancelled || !normalized) return;
+
+        const totalSeconds = normalized.totalSeconds || 0;
+        const totalMeters = normalized.totalMeters || 0;
+        const totalMiles = (totalMeters * 0.000621371).toFixed(1);
+        const h = Math.floor(totalSeconds / 3600);
+        const m = Math.floor((totalSeconds % 3600) / 60);
+
+        setLocalRouteInfo({
+          jobId: job.id,
+          distance: `${totalMiles} mi`,
+          duration: h > 0 ? `${h}h ${m}m` : `${m}m`,
+          overviewPath: normalized.overviewPath || [],
+          steps: normalized.plainTextSteps || [],
+        });
+      } catch {
+        if (!cancelled) setLocalRouteInfo(null);
+      }
+    })();
 
     return () => {
       cancelled = true;
